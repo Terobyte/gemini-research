@@ -1,0 +1,7 @@
+.blackboxcli/
+.blackbox/
+__pycache__/
+debug/
+*.pyc
+.env
+session.json

@@ -1,0 +1,6 @@
+# Core dependencies
+patchright>=0.1.0
+click>=8.0.0
+loguru>=0.7.0
+html2text>=2020.1.16
+python-slugify>=8.0.0
