@@ -42,6 +42,8 @@ class DeepResearchAutomator:
     def __init__(self):
         self.browser = StealthBrowser()
         self.extractor = ReportExtractor()
+        self.last_error: Optional[str] = None
+        self.last_chat_url: Optional[str] = None
 
     def login(self) -> None:
         """Login flow - open browser, wait for manual login, save session."""
@@ -81,7 +83,7 @@ class DeepResearchAutomator:
         time.sleep(3)
         return not self._needs_login()
 
-    def run_research(self, query: str) -> Optional[Path]:
+    def run_research(self, query: str, timeout: int = 1800) -> Optional[Path]:
         """
         Run a Deep Research query.
         
@@ -92,6 +94,8 @@ class DeepResearchAutomator:
             Path to saved report file, or None on failure
         """
         logger.info(f"Starting Deep Research for: {query}")
+        self.last_error = None
+        self.last_chat_url = None
 
         self.browser.start(headless=True, storage_state=SESSION_FILE)
 
@@ -128,9 +132,13 @@ class DeepResearchAutomator:
                 logger.error("Failed to start research")
                 return None
 
+            self._remember_current_chat_url()
+            if self.last_chat_url:
+                logger.info("Current Gemini chat: {}", self.last_chat_url)
+
             # Wait for research to complete
             logger.info("Research started. Waiting for completion...")
-            report_html = self._wait_for_completion()
+            report_html = self._wait_for_completion(timeout=timeout)
 
             if not report_html:
                 logger.error("Research did not complete successfully")
@@ -149,7 +157,7 @@ class DeepResearchAutomator:
         finally:
             self.browser.close()
 
-    def recover_report(self, chat_url: str, query: str) -> Optional[Path]:
+    def recover_report(self, chat_url: str, query: str, timeout: int = 600) -> Optional[Path]:
         """
         Recover and save a report from an existing Gemini Deep Research chat.
 
@@ -161,6 +169,8 @@ class DeepResearchAutomator:
             Path to saved report file, or None on failure
         """
         logger.info(f"Recovering Deep Research report from: {chat_url}")
+        self.last_error = None
+        self.last_chat_url = chat_url
 
         self.browser.start(headless=True, storage_state=SESSION_FILE)
 
@@ -177,7 +187,7 @@ class DeepResearchAutomator:
                 self.browser.navigate(chat_url)
                 time.sleep(3)
 
-            report_html = self._wait_for_completion(timeout=600)
+            report_html = self._wait_for_completion(timeout=timeout)
 
             if not report_html:
                 logger.error("Could not recover a final report from the existing chat")
@@ -386,6 +396,20 @@ class DeepResearchAutomator:
 
             # Research plan generation can take a while, so keep polling.
             for attempt in range(60):
+                blocking_reason = self._detect_blocking_state()
+                if blocking_reason:
+                    self.last_error = blocking_reason
+                    logger.error(blocking_reason)
+                    self._save_debug_snapshot(
+                        label="blocked-before-start",
+                        elapsed=attempt * 3,
+                        spinner_selector=None,
+                        start_research_visible=False,
+                        create_report_visible=False,
+                        export_visible=False,
+                    )
+                    return False
+
                 for selector in start_selectors:
                     try:
                         locator = page.locator(selector)
@@ -437,18 +461,28 @@ class DeepResearchAutomator:
         create_report_selectors = [
             'button:has-text("Create report"):visible',
             'button:has-text("Create Report"):visible',
+            'button:has-text("Generate report"):visible',
+            'button:has-text("Generate Report"):visible',
+            'button:has-text("Final report"):visible',
+            'button:has-text("Generate final report"):visible',
             'button:has-text("Создать отчет"):visible',
             'button:has-text("Создать отчёт"):visible',
+            'button:has-text("Сформировать отчет"):visible',
+            'button:has-text("Сформировать отчёт"):visible',
+            '[aria-label*="Create report"]:visible',
+            '[aria-label*="Generate report"]:visible',
+            '[aria-label*="Создать отчет"]:visible',
+            '[aria-label*="Создать отчёт"]:visible',
         ]
 
         export_selectors = [
-            'button[aria-label*="Export"]',
-            'button[aria-label*="export"]',
-            'button:has-text("Export")',
-            'button:has-text("Share")',
-            'button[aria-label*="Поделиться"]',
-            'button:has-text("Поделиться")',
-            '[data-test-id="export-button"]',
+            'button[aria-label*="Export"]:visible',
+            'button[aria-label*="export"]:visible',
+            'button:has-text("Export"):visible',
+            'button:has-text("Share"):visible',
+            'button[aria-label*="Поделиться"]:visible',
+            'button:has-text("Поделиться"):visible',
+            '[data-test-id="export-button"]:visible',
         ]
 
         spinner_selectors = [
@@ -467,19 +501,44 @@ class DeepResearchAutomator:
         report_spinner_seen = False
         report_phase_complete = False
         debug_snapshot_taken = False
+        last_processing_status = ""
+        last_processing_status_elapsed = 0
+        last_chat_refresh_elapsed = 0
+        chat_refresh_interval = max(120, poll_interval * 12)
         
         while elapsed < timeout:
             elapsed = int(time.time() - start_time)
+            self._remember_current_chat_url()
+
+            blocking_reason = self._detect_blocking_state()
+            if blocking_reason:
+                self.last_error = blocking_reason
+                self._save_debug_snapshot(
+                    label="blocked",
+                    elapsed=elapsed,
+                    spinner_selector=last_spinner_selector,
+                    start_research_visible=start_research_visible if "start_research_visible" in locals() else False,
+                    create_report_visible=False,
+                    export_visible=False,
+                )
+                logger.error(blocking_reason)
+                return None
 
             spinner_selector = self._first_visible_selector(spinner_selectors)
             spinner_visible = spinner_selector is not None
             start_research_visible = self._has_visible_selector(start_research_selectors)
             create_report_visible = self._has_visible_selector(create_report_selectors)
-            export_visible = self._has_visible_selector(export_selectors)
+            export_visible = self._has_visible_report_export(export_selectors)
+            processing_status = self._get_processing_status_text()
 
             if spinner_selector != last_spinner_selector:
                 logger.info("Spinner selector match: {}", spinner_selector or "none")
                 last_spinner_selector = spinner_selector
+
+            if processing_status and processing_status != last_processing_status:
+                logger.info("Gemini research status: {}", processing_status)
+                last_processing_status = processing_status
+                last_processing_status_elapsed = elapsed
 
             if not report_requested:
                 if spinner_visible:
@@ -535,6 +594,30 @@ class DeepResearchAutomator:
                 )
                 debug_snapshot_taken = True
 
+            status_stale_for = (
+                elapsed - last_processing_status_elapsed
+                if last_processing_status
+                else elapsed
+            )
+
+            if (
+                self.last_chat_url
+                and phase in {"researching", "reporting"}
+                and elapsed - last_chat_refresh_elapsed >= chat_refresh_interval
+                and status_stale_for >= chat_refresh_interval
+            ):
+                logger.info(
+                    "Gemini chat looks stale in this browser; reloading {} to pick up server-side progress",
+                    self.last_chat_url,
+                )
+                if self._refresh_current_chat_view():
+                    last_chat_refresh_elapsed = elapsed
+                    report_html = self._extract_report_html(require_final_report=True)
+                    if report_html:
+                        logger.success("Recovered final report after refreshing the Gemini chat.")
+                        return report_html
+                    continue
+
             report_html = None
             can_extract_final = False
 
@@ -547,7 +630,7 @@ class DeepResearchAutomator:
 
             # Gemini exposes export controls before the final report is actually rendered.
             # Never extract while the spinner is still active; wait for the in-progress UI to clear.
-            if export_visible and can_extract_final and not spinner_visible:
+            if can_extract_final and not spinner_visible:
                 report_html = self._extract_report_html(require_final_report=True)
 
             if report_html:
@@ -568,15 +651,201 @@ class DeepResearchAutomator:
             # Wait before next poll
             time.sleep(poll_interval)
         
-        if self._has_visible_selector(export_selectors):
-            logger.info("Timeout reached; attempting one final extraction from the current chat")
-            report_html = self._extract_report_html(require_final_report=True)
-            if report_html:
-                logger.success("Recovered final report at timeout boundary.")
-                return report_html
+        self._save_debug_snapshot(
+            label="timeout",
+            elapsed=elapsed,
+            spinner_selector=last_spinner_selector,
+            start_research_visible=self._has_visible_selector(start_research_selectors),
+            create_report_visible=self._has_visible_selector(create_report_selectors),
+            export_visible=self._has_visible_report_export(export_selectors),
+        )
+
+        logger.info("Timeout reached; attempting one final extraction from the current chat")
+        report_html = self._extract_report_html(require_final_report=True)
+        if report_html:
+            logger.success("Recovered final report at timeout boundary.")
+            return report_html
+
+        if self.last_chat_url:
+            logger.info("Final recovery attempt: reload the completed Gemini chat and extract again")
+            if self._refresh_current_chat_view():
+                report_html = self._extract_report_html(require_final_report=True)
+                if report_html:
+                    logger.success("Recovered final report after reloading the Gemini chat at timeout.")
+                    return report_html
 
         logger.error(f"Research timed out after {timeout} seconds")
+        if self.last_chat_url:
+            self.last_error = (
+                f"Research timed out after {timeout} seconds. "
+                f"Retry with --chat-url \"{self.last_chat_url}\" to recover the report."
+            )
+        else:
+            self.last_error = f"Research timed out after {timeout} seconds"
         return None
+
+    def _detect_blocking_state(self) -> Optional[str]:
+        """Detect visible Gemini states that block research, like exhausted quotas."""
+        page = self.browser.page
+
+        if not page:
+            return None
+
+        try:
+            text = page.evaluate(
+                """() => {
+                    const bodyText = document.body ? (document.body.innerText || "") : "";
+                    return bodyText.trim();
+                }"""
+            )
+        except Exception as e:
+            logger.debug("Could not read page text for blocking-state detection: {}", e)
+            return None
+
+        normalized = re.sub(r"\s+", " ", (text or "")).strip().lower()
+        if not normalized:
+            return None
+
+        quota_markers = [
+            "you've reached your limit",
+            "you have reached your limit",
+            "you've hit your limit",
+            "you have hit your limit",
+            "limit reached",
+            "usage limit",
+            "rate limit",
+            "too many requests",
+            "try again later",
+            "deep research is unavailable",
+            "deep research isn’t available",
+            "deep research is not available",
+            "upgrade to google ai",
+            "upgrade to google one ai premium",
+            "вы достигли лимита",
+            "вы исчерпали лимит",
+            "достигнут лимит",
+            "лимит запросов",
+            "лимит использования",
+            "слишком много запросов",
+            "попробуйте позже",
+            "deep research недоступ",
+        ]
+
+        if any(marker in normalized for marker in quota_markers):
+            preview = normalized[:220]
+            return f"Gemini blocked the research request, likely due to quota or rate limits. Page text: {preview}"
+
+        return None
+
+    def _remember_current_chat_url(self) -> Optional[str]:
+        """Persist the current chat URL so a finished report can be recovered later."""
+        page = self.browser.page
+
+        if not page:
+            return self.last_chat_url
+
+        current_url = (page.url or "").split("?", 1)[0]
+        if re.match(r"^https://gemini\.google\.com/app/[A-Za-z0-9_-]+$", current_url):
+            self.last_chat_url = current_url
+
+        return self.last_chat_url
+
+    def _refresh_current_chat_view(self) -> bool:
+        """Reload the current chat so Gemini serves the latest server-side research state."""
+        page = self.browser.page
+        chat_url = self._remember_current_chat_url()
+
+        if not page or not chat_url:
+            return False
+
+        try:
+            page.goto(chat_url, wait_until="load", timeout=60000)
+            time.sleep(5)
+            self._remember_current_chat_url()
+            return True
+        except Exception as e:
+            logger.warning("Failed to refresh Gemini chat {}: {}", chat_url, e)
+            return False
+
+    def _get_processing_status_text(self) -> str:
+        """Read the visible Deep Research progress text from the page, if present."""
+        page = self.browser.page
+
+        if not page:
+            return ""
+
+        try:
+            status_text = page.evaluate(
+                """() => {
+                    const selectors = [
+                      'deep-research-processing-status .status-text',
+                      '.processing-status .status-text',
+                      'thinking-panel .browse-header',
+                    ];
+
+                    const chunks = [];
+                    const seen = new Set();
+
+                    for (const selector of selectors) {
+                      for (const element of document.querySelectorAll(selector)) {
+                        const rect = element.getBoundingClientRect();
+                        const style = window.getComputedStyle(element);
+                        const visible = (
+                          rect.width > 0 &&
+                          rect.height > 0 &&
+                          style.visibility !== 'hidden' &&
+                          style.display !== 'none'
+                        );
+                        if (!visible) continue;
+
+                        const text = (element.innerText || '').trim();
+                        if (text && !seen.has(text)) {
+                          seen.add(text);
+                          chunks.push(text);
+                        }
+                      }
+                    }
+
+                    return chunks.join(' | ');
+                }"""
+            )
+        except Exception as e:
+            logger.debug("Could not read research status text: {}", e)
+            return ""
+
+        return re.sub(r"\s+", " ", (status_text or "")).strip()
+
+    def _has_visible_report_export(self, selectors: list[str]) -> bool:
+        """Detect report export/share controls while ignoring the generic share-chat button."""
+        page = self.browser.page
+
+        if not page:
+            return False
+
+        for selector in selectors:
+            try:
+                locator = page.locator(selector)
+                count = min(locator.count(), 10)
+                for index in range(count):
+                    candidate = locator.nth(index)
+                    try:
+                        if not candidate.is_visible():
+                            continue
+
+                        aria_label = (candidate.get_attribute("aria-label") or "").strip().lower()
+                        text = (candidate.inner_text() or "").strip().lower()
+                        combined = f"{aria_label} {text}".strip()
+
+                        if "поделиться чатом" in combined or "share chat" in combined:
+                            continue
+
+                        return True
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+
+        return False
 
     def _has_visible_selector(self, selectors: list[str]) -> bool:
         """Return True if any selector currently matches a visible element."""
@@ -588,8 +857,14 @@ class DeepResearchAutomator:
 
         for selector in selectors:
             try:
-                if page.locator(selector).count() > 0:
-                    return selector
+                locator = page.locator(selector)
+                count = min(locator.count(), 10)
+                for index in range(count):
+                    try:
+                        if locator.nth(index).is_visible():
+                            return selector
+                    except Exception:
+                        continue
             except Exception:
                 continue
 
@@ -602,9 +877,20 @@ class DeepResearchAutomator:
         for selector in selectors:
             try:
                 locator = page.locator(selector)
-                if locator.count() > 0:
-                    locator.first.click()
-                    return True
+                count = min(locator.count(), 10)
+                for index in range(count):
+                    candidate = locator.nth(index)
+                    try:
+                        if not candidate.is_visible():
+                            continue
+                        candidate.click(timeout=5000)
+                        return True
+                    except Exception:
+                        try:
+                            candidate.evaluate("(node) => node.click()")
+                            return True
+                        except Exception:
+                            continue
             except Exception:
                 continue
 
@@ -685,6 +971,109 @@ class DeepResearchAutomator:
 
         return text_length >= 3000 and heading_count >= 3 and link_count >= 5
 
+    def _collect_report_candidates(self) -> list[dict]:
+        """Collect large DOM fragments that look like the final report."""
+        page = self.browser.page
+
+        selectors = [
+            'message-content .markdown',
+            '.markdown.markdown-main-panel',
+            'model-response .markdown',
+            'response-element .markdown',
+            '[id^="model-response"] .markdown',
+            '.response-container .markdown',
+            '[class*="model-response"]',
+            'message-content',
+            'response-content',
+            '.markdown-content',
+            'main',
+            'article',
+            '[role="main"]',
+            '.conversation-container',
+            '.chat-turn-container',
+        ]
+
+        try:
+            candidates = page.evaluate(
+                """
+                (selectors) => {
+                  const collected = new Map();
+
+                  const pushCandidate = (element, source) => {
+                    if (!element) return;
+
+                    const html = (element.innerHTML || "").trim();
+                    const text = (element.innerText || "").trim();
+                    if (!html || text.length < 200) return;
+
+                    const headings = element.querySelectorAll("h1, h2, h3, h4").length;
+                    const links = element.querySelectorAll("a[href]").length;
+                    const lists = element.querySelectorAll("ul, ol").length;
+                    const paragraphs = element.querySelectorAll("p").length;
+                    const structuralBonus = element.matches("main, article, [role='main']")
+                      ? 600
+                      : 0;
+                    const score =
+                      text.length +
+                      headings * 250 +
+                      links * 80 +
+                      lists * 40 +
+                      paragraphs * 20 +
+                      structuralBonus;
+
+                    const key = `${source}:${text.slice(0, 160)}`;
+                    const existing = collected.get(key);
+                    if (!existing || score > existing.score) {
+                      collected.set(key, {
+                        source,
+                        html,
+                        textLength: text.length,
+                        htmlLength: html.length,
+                        headingCount: headings,
+                        linkCount: links,
+                        score,
+                      });
+                    }
+                  };
+
+                  selectors.forEach((selector) => {
+                    document.querySelectorAll(selector).forEach((element) => {
+                      pushCandidate(element, selector);
+                    });
+                  });
+
+                  document.querySelectorAll("main, article, [role='main'], section, div").forEach((element) => {
+                    const text = (element.innerText || "").trim();
+                    if (text.length < 1500) return;
+
+                    const headings = element.querySelectorAll("h1, h2, h3, h4").length;
+                    const links = element.querySelectorAll("a[href]").length;
+                    if (headings < 2 || links < 3) return;
+
+                    pushCandidate(element, "broad-dom-scan");
+                  });
+
+                  return Array.from(collected.values())
+                    .sort((a, b) => b.score - a.score)
+                    .slice(0, 12);
+                }
+                """,
+                selectors,
+            )
+        except Exception as e:
+            logger.warning("Failed to collect report candidates from DOM: {}", e)
+            return []
+
+        if candidates:
+            logger.info(
+                "Collected {} report candidate(s); best source={} html_length={}",
+                len(candidates),
+                candidates[0].get("source", "unknown"),
+                candidates[0].get("htmlLength", 0),
+            )
+
+        return candidates
+
     def _save_debug_snapshot(
         self,
         label: str,
@@ -728,37 +1117,24 @@ class DeepResearchAutomator:
         page = self.browser.page
 
         try:
-            report_selectors = [
-                'message-content .markdown',
-                '.markdown.markdown-main-panel',
-                'model-response .markdown',
-                'response-element .markdown',
-                '[id^="model-response"] .markdown',
-                '.response-container .markdown',
-                '[class*="model-response"]',
-                'message-content',
-                'response-content',
-                '.markdown-content',
-            ]
-
             best_candidate = None
 
-            for selector in report_selectors:
-                try:
-                    locator = page.locator(selector)
-                    if locator.count() > 0:
-                        element = locator.last
-                        html = element.inner_html()
-                        if html and len(html) > 100:
-                            if self._looks_like_final_report(html):
-                                logger.info(f"Extracted {len(html)} characters of final report HTML")
-                                return html
-
-                            if not self._looks_like_research_plan(html):
-                                if best_candidate is None or len(html) > len(best_candidate):
-                                    best_candidate = html
-                except Exception:
+            for candidate in self._collect_report_candidates():
+                html = candidate.get("html", "")
+                if not html or len(html) <= 100:
                     continue
+
+                if self._looks_like_final_report(html):
+                    logger.info(
+                        "Extracted {} characters of final report HTML from {}",
+                        len(html),
+                        candidate.get("source", "unknown"),
+                    )
+                    return html
+
+                if not self._looks_like_research_plan(html):
+                    if best_candidate is None or len(html) > len(best_candidate):
+                        best_candidate = html
 
             page_html = page.content()
             if self._looks_like_final_report(page_html):
@@ -781,8 +1157,9 @@ class DeepResearchAutomator:
 @click.command()
 @click.option("--login", "do_login", is_flag=True, help="Login and save session")
 @click.option("--chat-url", help="Recover and save a report from an existing Gemini chat URL")
+@click.option("--timeout", default=1800, show_default=True, type=int, help="Maximum wait time in seconds")
 @click.argument("query", required=False)
-def main(do_login: bool, chat_url: Optional[str], query: Optional[str]):
+def main(do_login: bool, chat_url: Optional[str], timeout: int, query: Optional[str]):
     """
     Google Gemini Deep Research Automation
     
@@ -801,11 +1178,14 @@ def main(do_login: bool, chat_url: Optional[str], query: Optional[str]):
             click.echo('Usage: python deep_research.py --chat-url "https://gemini.google.com/app/..." "your research query"')
             sys.exit(1)
 
-        result = automator.recover_report(chat_url, query)
+        result = automator.recover_report(chat_url, query, timeout=timeout)
         if result:
             click.echo(f"\n✅ Report recovered! Saved to: {result}")
         else:
-            click.echo("\n❌ Report recovery failed. Check logs for details.")
+            if automator.last_error:
+                click.echo(f"\n❌ Report recovery failed: {automator.last_error}")
+            else:
+                click.echo("\n❌ Report recovery failed. Check logs for details.")
             sys.exit(1)
         return
     
@@ -814,12 +1194,15 @@ def main(do_login: bool, chat_url: Optional[str], query: Optional[str]):
         click.echo("Usage: python deep_research.py \"your research query\"")
         sys.exit(1)
     
-    result = automator.run_research(query)
+    result = automator.run_research(query, timeout=timeout)
     
     if result:
         click.echo(f"\n✅ Research complete! Report saved to: {result}")
     else:
-        click.echo("\n❌ Research failed. Check logs for details.")
+        if automator.last_error:
+            click.echo(f"\n❌ Research failed: {automator.last_error}")
+        else:
+            click.echo("\n❌ Research failed. Check logs for details.")
         sys.exit(1)
 
 
